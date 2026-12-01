@@ -28,6 +28,7 @@ import subprocess
 
 import os
 import re
+import json
 import tempfile
 import subprocess
 import shutil
@@ -183,7 +184,7 @@ def get_pmid_via_search_in_pubmex_line_by_line(
     
 
 def get_title_via_pmid(pmid, debug, reference='', customed_title=''):
-    """Use biopython to get summary dict.
+    """Use the NCBI E-utilities (esummary) to get a formatted title for a PMID.
 
     input:
      * pmid of a publication, e.g. 17123955
@@ -196,98 +197,42 @@ def get_title_via_pmid(pmid, debug, reference='', customed_title=''):
   <title>
    Structure and mechanism of a methyltransferase ribozyme
   </title>
-  
+
     """
-    import urllib.request
-    from bs4 import BeautifulSoup
-    if pmid:
-        ic(pmid)
-        o = urllib.request.urlopen('http://pubmed.ncbi.nlm.nih.gov/' + pmid)
-        txt = o.read()
-        soup = BeautifulSoup(txt, 'html.parser')
+    if not pmid:
+        return None
 
-        # if debug: ic(soup.prettify())
-    
-        title = soup.title.string
-        # content="Nat Chem Biol" name="citation_publisher">
-        journal = re.findall(r'content="(.+)" name="citation_publisher"', soup.prettify())[0]
-        ic(journal)
-        journal = journal.replace(' ', '')  # Nat Chem Biol -> NatChemBiol
-        # <meta content="2022/03/17" name="citation_online_date">
-        year = re.findall(r'meta content="(\d+)/\d+/\d+" name="citation_online_date', soup.prettify())
-        if not year:
-            # <meta content="2007/3" name="citation_publication_date">
-            #  <meta content="2016/11/29" name="citation_publication_date">
-            year = re.findall(r'meta content="(\d+)/.+" name="citation_publication_date', soup.prettify())
-        year = year[0]
-        ic(year)
-        """
-> auths: ['Jie Deng',
-          'Timothy J Wilson',
-          'Jia Wang',
-          'Xuemei Peng',
-          'Mengxiao Li',
-          'Xiaowei Lin',
-          'Wenjian Liao',
-          'David M J Lilley',
-          'Lin Huang']
-        """
-        auths = re.findall(r'meta content="(.+)" name="citation_author"', soup.prettify())# [0]
-        ic(auths)
-        
-        first = auths[0].split()[-1]
-        last = auths[-1].split()[-1] # take last name
-        ic(first, last)
-        if first == last:
-            last = ''
-        ic(first, last)
-        all = first + '.' + last + '-' + title + '-' + journal + '.' + year + '.pdf'
-        all = all.replace(' ', '.')
-        return all
+    ic(pmid)
+    url = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&retmode=json&id=' + str(pmid)
+    o = urllib.request.urlopen(url)
+    data = json.loads(o.read().decode())
+    summary = data.get('result', {}).get(str(pmid))
+    if not summary:
+        return None
 
-    return None
+    title = summary['title'].strip().rstrip('.')
 
-    result = Entrez.esearch(db="pubmed", term=pmid, email=MAIL) # id
-    ic(Entrez.read(result))
-    try:
-        summary_dict = Entrez.read(result)[0]
-    except RuntimeError:  # there is NO pmd like this
-        return False
+    journal = summary['source']
+    ic(journal)
+    journal = journal.replace(' ', '')  # Nat Chem Biol -> NatChemBiol
 
-    if debug:
-        ic('summary_dict'.ljust(LJUST, LJUST_SPACER), summary_dict)
+    year_match = re.search(r'\d{4}', summary.get('pubdate') or summary.get('epubdate') or '')
+    year = year_match.group(0) if year_match else ''
+    ic(year)
 
-    if not reference:
-        title_of_pub = dot(summary_dict['Title'].strip())
+    # PubMed esummary author names are 'Surname Initials', e.g. 'Lilley DMJ'
+    auths = [a['name'] for a in summary.get('authors', [])]
+    ic(auths)
 
-        first_author = summary_dict['AuthorList'][0].split(' ')[0].strip()
-        title = first_author
-
-        last_author = summary_dict['LastAuthor'].split(' ')[0].strip()
-        if first_author != last_author:
-            title += '.' + last_author
-
-        if not customed_title:
-            title += DELIMITER_AUTHOR_TITLE + title_of_pub
-        else:
-            title += DELIMITER_AUTHOR_TITLE + prepare_customed_title(customed_title)
-
-        if ADD_PMID:
-            title += DELIMITER_AUTHOR_TITLE + pmid
-
-        title += DELIMITER_AUTHOR_TITLE + dot(summary_dict['Source'].replace(' ', ''))
-        title += '-' + str(summary_dict['PubDate'].split()[0])
-        title += '.pdf'
-
-        title = clean_string(title)
-
-        for k in list(JDICT.keys()):
-            title = title.replace(k, JDICT[k])
-
-    # TODO refernece
-    else:
-        title = ", ".join(summary_dict['AuthorList']) + " " + summary_dict['Title'].strip() + " " + summary_dict['Source'].strip() + " " + summary_dict['SO']
-    return title
+    first = auths[0].split()[0] if auths else ''
+    last = auths[-1].split()[0] if auths else ''
+    ic(first, last)
+    if first == last:
+        last = ''
+    ic(first, last)
+    all = first + '.' + last + '-' + title + '-' + journal + '.' + year + '.pdf'
+    all = all.replace(' ', '.')
+    return all
 
 
 def text2clip(title):
@@ -297,17 +242,18 @@ def text2clip(title):
 
 
 def doi2pmid(doi, debug):
-    """Get a PMID based on a given DOI.
+    """Get a PMID based on a given DOI, using the NCBI E-utilities.
 
-    https://www.ncbi.nlm.nih.gov/esearch.fcgi?db=pubmed&term=asthma&field=title
+    https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=<doi>
     """
-    # *needto be improved*
-    # doi = doi.replace('/', '-')
-    import urllib.request
-    o = urllib.request.urlopen('http://pubmed.ncbi.nlm.nih.gov/?term=%20' + doi + '&sort=date')
-    pmid = re.compile('data-article-pmid="(?P<pmid>\d+)"').search(str(o.read()))#soup.prettify())
-    if pmid:
-        return pmid['pmid']
+    url = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&term=' + urllib.parse.quote(doi)
+    if debug:
+        ic(url)
+    o = urllib.request.urlopen(url)
+    data = json.loads(o.read().decode())
+    idlist = data.get('esearchresult', {}).get('idlist', [])
+    if idlist:
+        return idlist[0]
     return None
 
 def title2pmid(title, debug):

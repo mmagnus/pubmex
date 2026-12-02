@@ -431,7 +431,53 @@ def get_title_via_doi(doi, debug=False, reference='', customed_title=''):
         if debug:
             ic('Not found in PubMed, although DOI (' + doi + ') was detected in the pdf!')
         pmid = get_pmid_via_doi_net(doi)
-        return get_title_via_pmid(pmid, debug, reference, customed_title)
+        title = get_title_via_pmid(pmid, debug, reference, customed_title)
+        if not title:
+            title = get_title_via_crossref(doi, debug)
+        return title
+
+
+def get_title_via_crossref(doi, debug=False):
+    """Get a formatted title from Crossref metadata for a DOI not indexed in PubMed.
+
+    Output format matches get_title_via_pmid: First.Last-Title-Journal.Year.pdf
+    """
+    url = 'https://api.crossref.org/works/' + urllib.parse.quote(doi)
+    if debug:
+        ic(url)
+    try:
+        o = urllib.request.urlopen(url, timeout=20)
+        msg = json.loads(o.read().decode())['message']
+    except Exception as e:
+        if debug:
+            ic('Crossref lookup failed', e)
+        return None
+
+    titles = msg.get('title') or []
+    if not titles:
+        return None
+    title = re.sub(r'<[^>]+>', '', titles[0]).strip().rstrip('.')
+
+    journal = (msg.get('container-title-short') or msg.get('short-container-title')
+               or msg.get('container-title') or [''])[0]
+    journal = journal.replace('.', '').replace(' ', '')  # Anal. Methods -> AnalMethods
+
+    year = ''
+    for key in ('published-print', 'published-online', 'issued', 'published'):
+        parts = (msg.get(key) or {}).get('date-parts') or [[]]
+        if parts[0] and parts[0][0]:
+            year = str(parts[0][0])
+            break
+
+    auths = [a.get('family') or a.get('name', '') for a in msg.get('author', [])]
+    first = auths[0] if auths else ''
+    last = auths[-1] if auths else ''
+    if first == last:
+        last = ''
+    if debug:
+        ic(title, journal, year, first, last)
+    all = first + '.' + last + '-' + title + '-' + journal + '.' + year + '.pdf'
+    return all.replace(' ', '.')
 
 def get_parser():
     """ display options """

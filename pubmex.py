@@ -276,14 +276,130 @@ def title2pmid(title, debug):
 
 
 def get_title_auto_from_text(text, debug, reference, customed_title):
+    if not text:
+        return None
+    title = None
     doi = get_doi_from_text(text, debug)
     if doi:
         title = get_title_via_doi(doi, debug, reference, customed_title)
-    if not doi or not title:
-        if debug: ic('DOI has *not* been found automatically!')
-        pmid = get_pmid_via_search_in_pubmex_line_by_line(text, debug)
-        title = get_title_via_pmid(pmid, debug)
+    if not title:
+        if debug: ic('DOI has *not* been found automatically! Trying title search')
+        title = get_title_via_title_search(text, debug)
     return title
+
+
+GREEK = {'α': 'alpha', 'β': 'beta', 'γ': 'gamma', 'δ': 'delta', 'ε': 'epsilon',
+         'κ': 'kappa', 'λ': 'lambda', 'μ': 'mu', 'σ': 'sigma', 'τ': 'tau',
+         'ω': 'omega', 'Δ': 'delta'}
+
+
+def _norm(s):
+    """Lowercase, spell out Greek letters, keep only ASCII letters and digits."""
+    s = re.sub(r'<[^>]+>', '', s)  # Crossref titles may carry <i>, <sub> tags
+    for k, v in GREEK.items():
+        s = s.replace(k, v)
+    return re.sub(r'[^a-z0-9]', '', s.lower())
+
+
+def _titles_match(candidate, title):
+    """True if a line from the PDF and a database title are the same paper title."""
+    import difflib
+    c, t = _norm(candidate), _norm(title)
+    if len(c) < 25 or not t:
+        return False
+    # the PDF line may be only part of a title broken over lines
+    if c in t and len(c) >= 0.5 * len(t):
+        return True
+    return difflib.SequenceMatcher(None, c, t).ratio() >= 0.9
+
+
+def _title_candidates(text, max_lines=40):
+    """Lines (and pairs/triples of lines) from the top of the text that may be the title.
+
+    Kept in document order, since the title is near the top of the first page.
+    """
+    lines = [l.strip() for l in text.split('\n') if l.strip()][:max_lines]
+    cands = []
+    for i in range(len(lines)):
+        for n in (1, 2, 3):
+            cand = ' '.join(lines[i:i + n])
+            if 30 <= len(cand) <= 300 and cand not in cands:
+                cands.append(cand)
+    return cands
+
+
+# PubMed stopwords: a stopword with a field tag (e.g. that[ti]) matches nothing,
+# which makes the whole AND query return 0 hits
+PUBMED_STOPWORDS = set('''a about again all almost also although always among an and another any are
+as at be because been before being between both but by can could did do does done due during each
+either enough especially etc for found from further had has have having here how however i if in
+into is it its itself just kg km made mainly make may mg might ml mm most mostly must nearly neither
+no nor obtained of often on our overall perhaps pmid quite rather really regarding seem seen several
+should show showed shown shows significantly since so some such than that the their theirs them then
+there therefore these they this those through thus to upon use used using various very was we were
+what when which while with within without would'''.split())
+
+
+def _query_words(cand):
+    for k, v in GREEK.items():
+        cand = cand.replace(k, v)
+    words = re.findall(r'[A-Za-z0-9]+', cand)
+    words = [w for w in words if len(w) > 2 and w.lower() not in PUBMED_STOPWORDS]
+    return words[:12]
+
+
+def get_title_via_title_search(text, debug=False, max_queries=25):
+    """Find the paper by searching PubMed, then Crossref, with candidate title lines.
+
+    A hit is accepted only if the returned title matches the candidate line.
+    """
+    import time
+    cands = _title_candidates(text)
+    if debug:
+        ic(len(cands))
+
+    # PubMed: AND of title words, field [ti]
+    for cand in cands[:max_queries]:
+        words = _query_words(cand)
+        if len(words) < 3:
+            continue
+        term = ' AND '.join(w + '[ti]' for w in words)
+        url = ('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=5&term='
+               + urllib.parse.quote(term))
+        try:
+            ids = json.loads(urllib.request.urlopen(url, timeout=20).read().decode())['esearchresult']['idlist']
+        except Exception as e:
+            if debug: ic('PubMed title search failed', e)
+            ids = []
+        time.sleep(0.35)  # NCBI allows ~3 requests/s without an API key
+        if not ids:
+            continue
+        url = ('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&retmode=json&id='
+               + ','.join(ids))
+        try:
+            res = json.loads(urllib.request.urlopen(url, timeout=20).read().decode())['result']
+        except Exception:
+            continue
+        time.sleep(0.35)
+        for pmid in ids:
+            if pmid in res and _titles_match(cand, res[pmid].get('title', '')):
+                if debug: ic('title match in PubMed', cand, pmid)
+                return get_title_via_pmid(pmid, debug)
+
+    # Crossref: bibliographic query for papers not in PubMed
+    for cand in cands[:5]:
+        url = ('https://api.crossref.org/works?rows=3&select=DOI,title&query.bibliographic='
+               + urllib.parse.quote(cand))
+        try:
+            items = json.loads(urllib.request.urlopen(url, timeout=20).read().decode())['message']['items']
+        except Exception as e:
+            if debug: ic('Crossref title search failed', e)
+            continue
+        for it in items:
+            if _titles_match(cand, (it.get('title') or [''])[0]):
+                if debug: ic('title match in Crossref', cand, it['DOI'])
+                return get_title_via_doi(it['DOI'], debug)
+    return None
     
 def pdf2text(filename, debug):
     """Convert a pdf file to a flat file.
@@ -303,16 +419,18 @@ def pdf2text(filename, debug):
     txtfn = TEMPFILE_NAME
     cmd = 'pdftotext ' + filename + ' ' + txtfn
 
-    process = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.run(cmd, shell=True, capture_output=True)
 
-    out = process.stdout.read().decode()
-    err = process.stderr.read().decode()
+    out = process.stdout.decode()
+    err = process.stderr.decode()
 
     if debug:
         ic('out:', out)
         ic('err:', err)
 
-    if not err:
+    # pdftotext often prints recoverable warnings (e.g. broken xref) to stderr
+    # while still producing usable text, so rely on the exit code instead
+    if process.returncode == 0 and os.path.exists(txtfn):
         txt = open(txtfn, encoding="utf8", errors='ignore').read()
         if debug:
             ic(txtfn, "is going to be opened")
@@ -415,6 +533,8 @@ def get_title_via_doi(doi, debug=False, reference='', customed_title=''):
     output:
     * title: string
     """
+    if not doi:
+        return ''
     doi = doi.replace('DOI:', '')
     doi = doi.replace('doi:', '')
     if len(doi) < 10:
@@ -573,13 +693,17 @@ def main():
             # import pdf2doi
             import pdf2doi
             pdf2doi.config.set('verbose', False)
-            doi =  pdf2doi.pdf2doi(filename)
-            title = get_title_via_doi(doi['identifier'], debug=debug, reference='', customed_title='')
+            title_from_tag = ''
+            doi = pdf2doi.pdf2doi(filename)
+            title = get_title_via_doi((doi or {}).get('identifier'), debug=debug, reference='', customed_title='')
             # ic.disable()
             if not title:
                 # check if filename is a DOI
-                fn = os.path.basename(filename)    
-                title = get_title_via_doi(fn.replace('.pdf', '').replace(':', '/'), args.debug, False, args.keywords)
+                fn = os.path.basename(filename).replace('.pdf', '')
+                if is_it_pmid(fn):
+                    title = get_title_via_pmid(fn, args.debug, False, args.keywords)
+                else:
+                    title = get_title_via_doi(fn.replace(':', '/'), args.debug, False, args.keywords)
                 title_from_tag = ''
 
             if not title:
